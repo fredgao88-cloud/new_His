@@ -1,0 +1,177 @@
+/* ============================================================================
+   New HIS Clinical Design System
+   High-craft medical aesthetics + dense clinical ergonomics
+   ============================================================================ */
+
+:root {
+  --his-primary: #0f6cbd;
+  --his-teal: #0d9488;
+  --his-bg: #f3f6fa;
+  --his-border: #e5eaf2;
+  --his-text: #0f172a;
+  --his-muted: #64748b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--his-bg);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Tabular numbers for financial amounts, quantities, and vitals */
+.ant-table-cell,
+.ant-statistic-content-value {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp elevated cards */
+.ant-card {
+  border-color: var(--his-border) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+.ant-card-head {
+  border-bottom-color: var(--his-border) !important;
+  min-height: 40px !important;
+}
+
+.ant-table-thead > tr > th {
+  background: #f8fafc !important;
+  color: #334155 !important;
+  font-weight: 600 !important;
+}
+
+/* Multi-tab workspace bar */
+.his-tab-bar {
+  background: #ffffff;
+  border-bottom: 1px solid var(--his-border);
+  padding: 6px 16px 0;
+  position: sticky;
+  top: 56px;
+  z-index: 15;
+}
+
+.his-tab-bar .ant-tabs-nav {
+  margin-bottom: 0 !important;
+}
+
+.his-tab-bar .ant-tabs-tab {
+  border-radius: 6px 6px 0 0 !important;
+  padding: 6px 14px !important;
+  font-size: 14px !important;
+  background: #f8fafc !important;
+  border-color: var(--his-border) !important;
+}
+
+.his-tab-bar .ant-tabs-tab-active {
+  background: #ffffff !important;
+  border-bottom-color: #ffffff !important;
+  font-weight: 600;
+}
+
+/* Split-screen Login */
+.his-login-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  background: #ffffff;
+}
+
+.his-login-hero {
+  background: linear-gradient(135deg, #0b3b68 0%, #0f6cbd 52%, #0d9488 100%);
+  color: #ffffff;
+  padding: 56px 64px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+  overflow: hidden;
+}
+
+.his-login-hero::after {
+  content: '';
+  position: absolute;
+  width: 520px;
+  height: 520px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0) 70%);
+  right: -140px;
+  bottom: -140px;
+  pointer-events: none;
+}
+
+.his-login-panel {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  background: #f8fafc;
+}
+
+.his-login-card {
+  width: 100%;
+  max-width: 420px;
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 36px 32px;
+  border: 1px solid var(--his-border);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+}
+
+/* Quick action cards on dashboard */
+.his-quick-tile {
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--his-border);
+  background: #ffffff;
+  transition: all 0.18s ease;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.his-quick-tile:hover {
+  border-color: var(--his-primary);
+  box-shadow: 0 4px 14px rgba(15, 108, 189, 0.1);
+  transform: translateY(-1px);
+}
+
+.his-quick-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+@media (max-width: 900px) {
+  .his-login-shell {
+    grid-template-columns: 1fr;
+  }
+  .his-login-hero {
+    display: none;
+  }
+}

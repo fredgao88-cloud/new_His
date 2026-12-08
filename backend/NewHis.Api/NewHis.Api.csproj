@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.10" />
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="6.8.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\NewHis.SharedKernel\NewHis.SharedKernel.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Identity\NewHis.Modules.Identity.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Patients\NewHis.Modules.Patients.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Outpatient\NewHis.Modules.Outpatient.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Inpatient\NewHis.Modules.Inpatient.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Orders\NewHis.Modules.Orders.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Billing\NewHis.Modules.Billing.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Pharmacy\NewHis.Modules.Pharmacy.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Emr\NewHis.Modules.Emr.csproj" />
+    <ProjectReference Include="..\NewHis.Modules.Integration\NewHis.Modules.Integration.csproj" />
+  </ItemGroup>
+</Project>

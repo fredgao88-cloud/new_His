@@ -1,0 +1,30 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Node / Frontend
+node_modules/
+dist/
+.pnpm-store/
+
+# Env & secrets
+.env
+.env.local
+appsettings.Development.local.json
+appsettings.Production.json
+*.pfx
+*.key
+
+# Database backups & build caches (never commit real hospital data)
+backups/
+*.dump
+*.bak
+*.tsbuildinfo
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
