@@ -1,0 +1,58 @@
+services:
+  newhis-postgres:
+    image: docker.m.daocloud.io/library/postgres:16-alpine
+    container_name: newhis-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: newhis
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${NEWHIS_PG_PASSWORD:-NewHisPg@2026!}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - newhis_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d newhis"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  newhis-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: newhis-api
+    restart: unless-stopped
+    depends_on:
+      newhis-postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5080
+      ConnectionStrings__DefaultConnection: "Host=newhis-postgres;Port=5432;Database=newhis;Username=postgres;Password=${NEWHIS_PG_PASSWORD:-NewHisPg@2026!}"
+      Jwt__SigningKey: "${NEWHIS_JWT_KEY:-NewHis-Production-Signing-Key-ChangeMe-2026-Minimum-32Chars!}"
+      Integration__Yb__MockMode: "${NEWHIS_YB_MOCK:-true}"
+      Integration__Yb__TestMsBaseUrl: "${NEWHIS_YB_TESTMS_URL:-}"
+      Integration__Yb__TargetGatewayUrl: "${NEWHIS_YB_TARGET_URL:-}"
+      Integration__Yb__FixmedinsCode: "${NEWHIS_YB_FIXMEDINS_CODE:-H00000000000}"
+      Integration__Yb__FixmedinsName: "${NEWHIS_YB_FIXMEDINS_NAME:-NewHIS}"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:5080:5080"
+
+  newhis-web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: newhis-web
+    restart: unless-stopped
+    depends_on:
+      - newhis-api
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "0.0.0.0:8088:80"
+
+volumes:
+  newhis_pgdata:
