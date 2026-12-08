@@ -30,8 +30,8 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_URLS: http://+:5080
-      ConnectionStrings__DefaultConnection: "Host=newhis-postgres;Port=5432;Database=newhis;Username=postgres;Password=${NEWHIS_PG_PASSWORD:-NewHisPg@2026!}"
-      Jwt__SigningKey: "${NEWHIS_JWT_KEY:-NewHis-Production-Signing-Key-ChangeMe-2026-Minimum-32Chars!}"
+      ConnectionStrings__Default: "Host=newhis-postgres;Port=5432;Database=newhis;Username=postgres;Password=${NEWHIS_PG_PASSWORD:-NewHisPg@2026!}"
+      Jwt__SecretKey: "${NEWHIS_JWT_KEY:-NewHis-Production-Signing-Key-ChangeMe-2026-Minimum-32Chars!}"
       Integration__Yb__MockMode: "${NEWHIS_YB_MOCK:-true}"
       Integration__Yb__TestMsBaseUrl: "${NEWHIS_YB_TESTMS_URL:-}"
       Integration__Yb__TargetGatewayUrl: "${NEWHIS_YB_TARGET_URL:-}"
