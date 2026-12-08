@@ -362,8 +362,9 @@ Console.WriteLine($"  Source his_gh: {legacyPatients.Count}, Deduplicated patien
 
 // 7. 药房期初库存试迁移 (his_yfstock sl > 0 -> inv_stock_batch + inv_stock_ledger)
 Console.WriteLine("\n[Batch 7] Migrating initial pharmacy stock (his_yfstock -> inv_stock_batch)...");
-var pharmacyDeptId = await pgConn.ExecuteScalarAsync<long>("SELECT id FROM sys_dept WHERE code = '20' OR name LIKE '%西药房%' LIMIT 1;");
-var adminStaffId = await pgConn.ExecuteScalarAsync<long>("SELECT id FROM sys_staff WHERE staff_no = '0001' LIMIT 1;");
+var pharmacyDeptId = await pgConn.ExecuteScalarAsync<long>("SELECT id FROM sys_dept WHERE code = 'KS17' OR name LIKE '%西药房%' ORDER BY id LIMIT 1;");
+var adminStaffId = await pgConn.ExecuteScalarAsync<long?>("SELECT id FROM sys_staff WHERE staff_no IN ('HIS0000','0001') ORDER BY id LIMIT 1;")
+    ?? await pgConn.ExecuteScalarAsync<long>("SELECT id FROM sys_staff ORDER BY id LIMIT 1;");
 
 var legacyStock = (await sqlConn.QueryAsync<LegacyStockRow>("""
     SELECT LTRIM(RTRIM(ISNULL(ypbm, ''))) AS ypbm,

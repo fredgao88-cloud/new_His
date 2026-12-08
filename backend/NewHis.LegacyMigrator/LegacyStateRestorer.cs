@@ -130,9 +130,9 @@ public static class LegacyStateRestorer
         var defaultWardId = legacyWardIdToPgId.GetValueOrDefault(3, legacyWardIdToPgId.Values.First());
         var giWardId = legacyWardIdToPgId.GetValueOrDefault(6, defaultWardId);
 
-        // Re-link seeded login staff to real restored wards
-        await pgConn.ExecuteAsync("UPDATE sys_staff SET ward_id = @W WHERE staff_no IN ('NURSE001','DOC001');", new { W = defaultWardId });
-        await pgConn.ExecuteAsync("UPDATE sys_staff SET ward_id = @W WHERE staff_no = 'DOC002';", new { W = giWardId });
+        // Re-link real hospital staff to real restored wards
+        await pgConn.ExecuteAsync("UPDATE sys_staff SET ward_id = @W WHERE staff_no IN ('HIS100025','HIS100041','NURSE001','DOC001') OR dept_id = @TcmDept;", new { W = defaultWardId, TcmDept = tcmDeptId });
+        await pgConn.ExecuteAsync("UPDATE sys_staff SET ward_id = @W WHERE staff_no IN ('HIS100050','DOC002') OR dept_id = @GiDept;", new { W = giWardId, GiDept = giDeptId });
         Console.WriteLine($"  Restored {legacyWardIdToPgId.Count} real wards.");
 
         // 2. Restore Beds (his_bc -> sys_bed)
