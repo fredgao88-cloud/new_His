@@ -221,10 +221,22 @@ public sealed class YbGatewayClient(
         {
             "9001" => new { signinoutb = new { sign_no = $"MOCKSIGN{DateTime.Now:yyyyMMddHHmmss}", sign_time = nowStr } },
             "9002" => new { result = new { sign_time = nowStr } },
-            "1101" or "2001" => new
+            "1101" => BuildMock1101Output(inputPayload),
+            "2001" => new
             {
-                baseinfo = new { psn_no = $"PSN{DateTime.Now:HHmmss}", psn_name = "模拟参保人", gend = "1" },
-                insuinfo = new[] { new { insutype = "390", insuplc_admdvs = "150203", balc = 1280.50m, psn_insu_stas = "1" } }
+                trtinfo = new[]
+                {
+                    new
+                    {
+                        psn_no = $"PSN{DateTime.Now:HHmmss}",
+                        trt_chk_type = "01",
+                        fund_pay_type = "310100",
+                        trt_enjymnt_flag = "1",
+                        begndate = "2020-01-01",
+                        enddate = "2099-12-31",
+                        trt_chk_rslt = "待遇正常享受（Mock）"
+                    }
+                }
             },
             "2201" => new
             {
@@ -246,5 +258,103 @@ public sealed class YbGatewayClient(
         var respJson = JsonSerializer.Serialize(respObj);
         using var doc = JsonDocument.Parse(respJson);
         return new YbCallResult(msgId, true, false, "0", null, respJson, doc.RootElement.GetProperty("output").Clone());
+    }
+
+    private static object BuildMock1101Output(object inputPayload)
+    {
+        var certNo = "15020319850615001X";
+        try
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(inputPayload));
+            if (doc.RootElement.TryGetProperty("data", out var dataEl)
+                && dataEl.TryGetProperty("mdtrt_cert_no", out var cnEl))
+            {
+                var raw = cnEl.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(raw)) certNo = raw;
+            }
+        }
+        catch
+        {
+            // ignore mock input parsing failure
+        }
+
+        var brdy = "1985-06-15";
+        var gend = "1";
+        var age = 41;
+        if (certNo.Length == 18 && int.TryParse(certNo.Substring(6, 4), out var y)
+            && int.TryParse(certNo.Substring(10, 2), out var m)
+            && int.TryParse(certNo.Substring(12, 2), out var d)
+            && y >= 1900 && y <= DateTime.Today.Year && m is >= 1 and <= 12 && d is >= 1 and <= 31)
+        {
+            brdy = $"{y:D4}-{m:D2}-{d:D2}";
+            age = Math.Max(0, DateTime.Today.Year - y);
+            if (int.TryParse(certNo.Substring(16, 1), out var gDigit))
+            {
+                gend = gDigit % 2 == 0 ? "2" : "1";
+            }
+        }
+
+        var psnNo = $"150203{DateTime.Now:yyMMddHHmmss}";
+        return new
+        {
+            baseinfo = new
+            {
+                psn_no = psnNo,
+                psn_cert_type = "01",
+                certno = certNo,
+                psn_name = "模拟参保人",
+                gend,
+                naty = "01",
+                brdy,
+                age = age.ToString(),
+                expContent = ""
+            },
+            insuinfo = new object[]
+            {
+                new
+                {
+                    balc = 0.00m,
+                    insutype = "510",
+                    psn_type = "1101",
+                    psn_insu_stas = "2",
+                    psn_insu_date = "2018-01-01",
+                    paus_insu_date = "2024-06-30",
+                    cvlserv_flag = "0",
+                    insuplc_admdvs = "150203",
+                    emp_name = "包头市示例科技有限公司",
+                    psn_mgtcode = "150203",
+                    expContent = ""
+                },
+                new
+                {
+                    balc = 1280.50m,
+                    insutype = "310",
+                    psn_type = "1101",
+                    psn_insu_stas = "1",
+                    psn_insu_date = "2018-01-01",
+                    paus_insu_date = "",
+                    cvlserv_flag = "0",
+                    insuplc_admdvs = "150203",
+                    emp_name = "包头市示例科技有限公司",
+                    psn_mgtcode = "150203",
+                    expContent = ""
+                },
+                new
+                {
+                    balc = 0.00m,
+                    insutype = "330",
+                    psn_type = "1101",
+                    psn_insu_stas = "1",
+                    psn_insu_date = "2018-01-01",
+                    paus_insu_date = "",
+                    cvlserv_flag = "0",
+                    insuplc_admdvs = "150203",
+                    emp_name = "包头市示例科技有限公司",
+                    psn_mgtcode = "150203",
+                    expContent = ""
+                }
+            },
+            idetinfo = Array.Empty<object>()
+        };
     }
 }

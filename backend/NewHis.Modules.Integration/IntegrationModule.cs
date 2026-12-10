@@ -17,7 +17,8 @@ public sealed record YbReadCardRequest(
     string MdtrtCertType,   // 01 电子凭证 / 02 身份证 / 03 社保卡
     string MdtrtCertNo,
     string? CardSn,
-    string? RequestId);
+    string? RequestId,
+    string? PsnName = null);
 
 public sealed record YbReconcileRequest(DateTime? AcctDate);
 
@@ -133,17 +134,43 @@ public static class IntegrationModule
             }
 
             var (staffId, opterNo, opterName) = GetActorInfo(principal);
+            var certType = string.IsNullOrWhiteSpace(req.MdtrtCertType) ? "02" : req.MdtrtCertType.Trim();
+            var certInputNo = req.MdtrtCertNo.Trim();
+            var psnNameInput = req.PsnName?.Trim() ?? "";
+
+            // 若未显式传姓名且为身份证查询，尝试从本地患者档案按 patientId 或身份证号自动补全姓名
+            if (certType == "02" && string.IsNullOrWhiteSpace(psnNameInput))
+            {
+                await using var lookupConn = await dbFactory.OpenConnectionAsync(ct);
+                psnNameInput = await lookupConn.ExecuteScalarAsync<string?>(new CommandDefinition("""
+                    SELECT name FROM pat_patient
+                    WHERE merged_to_patient_id IS NULL
+                      AND ((@PatientId IS NOT NULL AND id = @PatientId) OR id_card_no = @CertNo)
+                    ORDER BY id DESC
+                    LIMIT 1;
+                    """, new { req.PatientId, CertNo = certInputNo }, cancellationToken: ct)) ?? "";
+
+                if (string.IsNullOrWhiteSpace(psnNameInput))
+                {
+                    throw new BusinessException(
+                        ErrorCodes.ValidationFailed,
+                        "请填写患者姓名",
+                        "就诊凭证类型为身份证(02)时，内蒙古医保平台要求同时提供人员姓名(psn_name)，请填写姓名后再查询。",
+                        400);
+                }
+            }
+
             var input = new
             {
                 data = new
                 {
-                    mdtrt_cert_type = string.IsNullOrWhiteSpace(req.MdtrtCertType) ? "02" : req.MdtrtCertType,
-                    mdtrt_cert_no = req.MdtrtCertNo.Trim(),
-                    card_sn = req.CardSn ?? "",
+                    mdtrt_cert_type = certType,
+                    mdtrt_cert_no = certInputNo,
+                    card_sn = req.CardSn?.Trim() ?? "",
                     begntime = "",
                     psn_cert_type = "01",
-                    certno = req.MdtrtCertNo.Trim(),
-                    psn_name = ""
+                    certno = certType == "02" ? certInputNo : "",
+                    psn_name = psnNameInput
                 }
             };
 
@@ -153,28 +180,82 @@ public static class IntegrationModule
                 throw new BusinessException(ErrorCodes.YbGatewayError, "医保人员信息查询失败", callRes.ErrMsg ?? "TestMS 异常", 502);
             }
 
-            string? psnNo = null, insutype = null, admdvs = null, psnName = null, certno = null, gend = null;
-            decimal balc = 0m;
+            Yb1101BaseInfo? baseInfo = null;
+            var insuList = new List<Yb1101InsuInfo>();
+            var idetList = new List<Yb1101IdetInfo>();
+
             if (callRes.Output.HasValue)
             {
                 var o = callRes.Output.Value;
-                if (o.TryGetProperty("baseinfo", out var bi))
+                if (o.TryGetProperty("baseinfo", out var bi) && bi.ValueKind == JsonValueKind.Object)
                 {
-                    if (bi.TryGetProperty("psn_no", out var pn)) psnNo = pn.GetString();
-                    if (bi.TryGetProperty("psn_name", out var nm)) psnName = nm.GetString();
-                    if (bi.TryGetProperty("certno", out var cn)) certno = cn.GetString();
-                    if (bi.TryGetProperty("gend", out var gd)) gend = gd.GetString();
+                    baseInfo = new Yb1101BaseInfo(
+                        PsnNo: GetJsonString(bi, "psn_no"),
+                        PsnCertType: GetJsonString(bi, "psn_cert_type"),
+                        Certno: GetJsonString(bi, "certno"),
+                        PsnName: GetJsonString(bi, "psn_name"),
+                        Gend: GetJsonString(bi, "gend"),
+                        Naty: GetJsonString(bi, "naty"),
+                        Brdy: GetJsonString(bi, "brdy"),
+                        Age: GetJsonString(bi, "age"),
+                        ExpContent: GetJsonString(bi, "expContent") ?? GetJsonString(bi, "exp_content"));
                 }
-                if (o.TryGetProperty("insuinfo", out var ii) && ii.ValueKind == JsonValueKind.Array && ii.GetArrayLength() > 0)
+
+                if (o.TryGetProperty("insuinfo", out var ii) && ii.ValueKind == JsonValueKind.Array)
                 {
-                    var first = ii[0];
-                    if (first.TryGetProperty("insutype", out var it)) insutype = it.GetString();
-                    if (first.TryGetProperty("insuplc_admdvs", out var ad)) admdvs = ad.GetString();
-                    if (first.TryGetProperty("balc", out var b) && b.TryGetDecimal(out var dec)) balc = dec;
+                    foreach (var item in ii.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        insuList.Add(new Yb1101InsuInfo(
+                            Balc: GetJsonDecimal(item, "balc"),
+                            Insutype: GetJsonString(item, "insutype"),
+                            PsnType: GetJsonString(item, "psn_type"),
+                            PsnInsuStas: GetJsonString(item, "psn_insu_stas"),
+                            PsnInsuDate: GetJsonString(item, "psn_insu_date"),
+                            PausInsuDate: GetJsonString(item, "paus_insu_date"),
+                            CvlservFlag: GetJsonString(item, "cvlserv_flag"),
+                            InsuplcAdmdvs: GetJsonString(item, "insuplc_admdvs"),
+                            EmpName: GetJsonString(item, "emp_name"),
+                            PsnMgtcode: GetJsonString(item, "psn_mgtcode"),
+                            ExpContent: GetJsonString(item, "expContent") ?? GetJsonString(item, "exp_content")));
+                    }
+                }
+
+                if (o.TryGetProperty("idetinfo", out var idt) && idt.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in idt.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        idetList.Add(new Yb1101IdetInfo(
+                            PsnIdetType: GetJsonString(item, "psn_idet_type"),
+                            PsnTypeLv: GetJsonString(item, "psn_type_lv"),
+                            Memo: GetJsonString(item, "memo"),
+                            Begntime: GetJsonString(item, "begntime"),
+                            Endtime: GetJsonString(item, "endtime")));
+                    }
                 }
             }
 
-            var rawCertNo = !string.IsNullOrWhiteSpace(certno) ? certno.Trim() : req.MdtrtCertNo.Trim();
+            // 智能选取主参保记录：优先正常参保(psn_insu_stas=1)且为主基本医保(310 职工 / 390 居民)
+            var selectedInsuIndex = SelectPrimaryInsuIndex(insuList);
+            var selectedInsu = selectedInsuIndex >= 0 ? insuList[selectedInsuIndex] : null;
+
+            var psnNo = baseInfo?.PsnNo;
+            var psnName = baseInfo?.PsnName;
+            var certno = baseInfo?.Certno;
+            var gend = baseInfo?.Gend;
+            var insutype = selectedInsu?.Insutype;
+            var admdvs = selectedInsu?.InsuplcAdmdvs;
+            var balc = selectedInsu?.Balc ?? 0m;
+
+            DateTime? parsedBirthDate = null;
+            if (!string.IsNullOrWhiteSpace(baseInfo?.Brdy) && DateTime.TryParse(baseInfo.Brdy, out var brdyDt))
+            {
+                parsedBirthDate = brdyDt.Date;
+            }
+            string? parsedGender = gend == "2" ? "F" : gend == "1" ? "M" : null;
+
+            var rawCertNo = !string.IsNullOrWhiteSpace(certno) ? certno.Trim() : certInputNo;
             var feeType = !string.IsNullOrWhiteSpace(admdvs) && !admdvs.StartsWith("1502") ? "YB_REMOTE" : "YB_LOCAL";
             var normalizedInsutype = insutype switch
             {
@@ -205,6 +286,8 @@ public static class IntegrationModule
                     SET yb_psn_no = COALESCE(@PsnNo, yb_psn_no),
                         yb_insutype = COALESCE(@Insutype, yb_insutype),
                         yb_insuplc_admdvs = COALESCE(@Admdvs, yb_insuplc_admdvs),
+                        birth_date = COALESCE(birth_date, @BirthDate),
+                        gender = CASE WHEN (gender IS NULL OR gender = 'U') AND @Gender IS NOT NULL THEN @Gender ELSE gender END,
                         default_fee_type = @FeeType,
                         updated_at = NOW()
                     WHERE id = @PatientId;
@@ -213,6 +296,8 @@ public static class IntegrationModule
                     PsnNo = psnNo,
                     Insutype = normalizedInsutype,
                     Admdvs = admdvs,
+                    BirthDate = parsedBirthDate,
+                    Gender = parsedGender,
                     FeeType = feeType,
                     PatientId = resolvedPatientId.Value
                 }, cancellationToken: ct));
@@ -221,18 +306,19 @@ public static class IntegrationModule
             {
                 var mrn = $"YB{DateTime.Now:yyyyMMddHHmmss}";
                 var name = !string.IsNullOrWhiteSpace(psnName) ? psnName.Trim() : $"医保患者({rawCertNo[^Math.Min(4, rawCertNo.Length)..]})";
-                var gender = gend == "2" ? "F" : gend == "1" ? "M" : "U";
+                var gender = parsedGender ?? "U";
                 resolvedPatientId = await conn.ExecuteScalarAsync<long>(new CommandDefinition("""
                     INSERT INTO pat_patient
-                        (mrn, name, gender, id_card_no, default_fee_type, yb_psn_no, yb_insutype, yb_insuplc_admdvs)
+                        (mrn, name, gender, birth_date, id_card_no, default_fee_type, yb_psn_no, yb_insutype, yb_insuplc_admdvs)
                     VALUES
-                        (@Mrn, @Name, @Gender, @IdCardNo, @FeeType, @PsnNo, @Insutype, @Admdvs)
+                        (@Mrn, @Name, @Gender, @BirthDate, @IdCardNo, @FeeType, @PsnNo, @Insutype, @Admdvs)
                     RETURNING id;
                     """, new
                 {
                     Mrn = mrn,
                     Name = name,
                     Gender = gender,
+                    BirthDate = parsedBirthDate,
                     IdCardNo = rawCertNo.Length <= 32 ? rawCertNo : null,
                     FeeType = feeType,
                     PsnNo = psnNo,
@@ -245,8 +331,15 @@ public static class IntegrationModule
             dynamic? patientDto = null;
             if (resolvedPatientId.HasValue)
             {
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE int_yb_transaction_log
+                    SET patient_id = @PatientId
+                    WHERE msgid = @MsgId AND patient_id IS NULL;
+                    """, new { PatientId = resolvedPatientId.Value, MsgId = callRes.MsgId }, cancellationToken: ct));
+
                 patientDto = await conn.QueryFirstOrDefaultAsync(new CommandDefinition("""
-                    SELECT id, mrn, name, gender, id_card_no AS "idCardNo", phone,
+                    SELECT id, mrn, name, gender, birth_date AS "birthDate",
+                           id_card_no AS "idCardNo", phone, address,
                            default_fee_type AS "defaultFeeType",
                            yb_psn_no AS "ybPsnNo", yb_insutype AS "ybInsutype",
                            yb_insuplc_admdvs AS "ybInsuplcAdmdvs"
@@ -263,10 +356,110 @@ public static class IntegrationModule
                 patient = patientDto,
                 psnNo,
                 insutype = normalizedInsutype ?? insutype,
+                rawInsutype = insutype,
                 insuplcAdmdvs = admdvs,
                 feeType,
-                balance = balc
+                balance = balc,
+                selectedInsuIndex,
+                baseinfo = baseInfo,
+                insuinfo = insuList,
+                idetinfo = idetList,
+                rawOutput = callRes.Output
             });
+        });
+
+        // 4.1 查询患者最近一次成功的医保 1101 全量返回快照（用于挂号详情侧栏展示）
+        group.MapGet("/yb/latest-1101", async (long patientId, IDbConnectionFactory dbFactory, CancellationToken ct) =>
+        {
+            await using var conn = await dbFactory.OpenConnectionAsync(ct);
+            var row = await conn.QueryFirstOrDefaultAsync<(string MsgId, string ResponseJson, DateTimeOffset CreatedAt)>(new CommandDefinition("""
+                SELECT msgid AS MsgId, response_payload::text AS ResponseJson, created_at AS CreatedAt
+                FROM int_yb_transaction_log
+                WHERE infno = '1101' AND status = 'SUCCESS' AND patient_id = @PatientId
+                ORDER BY id DESC
+                LIMIT 1;
+                """, new { PatientId = patientId }, cancellationToken: ct));
+
+            if (string.IsNullOrWhiteSpace(row.ResponseJson))
+            {
+                return Results.Ok(new { found = false });
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(row.ResponseJson);
+                var dataEl = doc.RootElement.TryGetProperty("data", out var d) ? d : doc.RootElement;
+                if (!dataEl.TryGetProperty("output", out var outputEl) || outputEl.ValueKind != JsonValueKind.Object)
+                {
+                    return Results.Ok(new { found = false });
+                }
+
+                Yb1101BaseInfo? baseInfo = null;
+                var insuList = new List<Yb1101InsuInfo>();
+                var idetList = new List<Yb1101IdetInfo>();
+
+                if (outputEl.TryGetProperty("baseinfo", out var bi) && bi.ValueKind == JsonValueKind.Object)
+                {
+                    baseInfo = new Yb1101BaseInfo(
+                        PsnNo: GetJsonString(bi, "psn_no"),
+                        PsnCertType: GetJsonString(bi, "psn_cert_type"),
+                        Certno: GetJsonString(bi, "certno"),
+                        PsnName: GetJsonString(bi, "psn_name"),
+                        Gend: GetJsonString(bi, "gend"),
+                        Naty: GetJsonString(bi, "naty"),
+                        Brdy: GetJsonString(bi, "brdy"),
+                        Age: GetJsonString(bi, "age"),
+                        ExpContent: GetJsonString(bi, "expContent") ?? GetJsonString(bi, "exp_content"));
+                }
+                if (outputEl.TryGetProperty("insuinfo", out var ii) && ii.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in ii.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        insuList.Add(new Yb1101InsuInfo(
+                            Balc: GetJsonDecimal(item, "balc"),
+                            Insutype: GetJsonString(item, "insutype"),
+                            PsnType: GetJsonString(item, "psn_type"),
+                            PsnInsuStas: GetJsonString(item, "psn_insu_stas"),
+                            PsnInsuDate: GetJsonString(item, "psn_insu_date"),
+                            PausInsuDate: GetJsonString(item, "paus_insu_date"),
+                            CvlservFlag: GetJsonString(item, "cvlserv_flag"),
+                            InsuplcAdmdvs: GetJsonString(item, "insuplc_admdvs"),
+                            EmpName: GetJsonString(item, "emp_name"),
+                            PsnMgtcode: GetJsonString(item, "psn_mgtcode"),
+                            ExpContent: GetJsonString(item, "expContent") ?? GetJsonString(item, "exp_content")));
+                    }
+                }
+                if (outputEl.TryGetProperty("idetinfo", out var idt) && idt.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in idt.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        idetList.Add(new Yb1101IdetInfo(
+                            PsnIdetType: GetJsonString(item, "psn_idet_type"),
+                            PsnTypeLv: GetJsonString(item, "psn_type_lv"),
+                            Memo: GetJsonString(item, "memo"),
+                            Begntime: GetJsonString(item, "begntime"),
+                            Endtime: GetJsonString(item, "endtime")));
+                    }
+                }
+
+                return Results.Ok(new
+                {
+                    found = true,
+                    msgId = row.MsgId,
+                    queriedAt = row.CreatedAt,
+                    selectedInsuIndex = SelectPrimaryInsuIndex(insuList),
+                    baseinfo = baseInfo,
+                    insuinfo = insuList,
+                    idetinfo = idetList,
+                    rawOutput = outputEl.Clone()
+                });
+            }
+            catch
+            {
+                return Results.Ok(new { found = false });
+            }
         });
 
         // 5. 医保超时/未决结算查证（5203）与 2601 冲正闭环
@@ -608,6 +801,81 @@ public static class IntegrationModule
 
         return api;
     }
+
+    private static string? GetJsonString(JsonElement obj, string propName)
+    {
+        if (!obj.TryGetProperty(propName, out var el)) return null;
+        return el.ValueKind switch
+        {
+            JsonValueKind.String => el.GetString(),
+            JsonValueKind.Number => el.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => el.GetRawText()
+        };
+    }
+
+    private static decimal GetJsonDecimal(JsonElement obj, string propName)
+    {
+        if (!obj.TryGetProperty(propName, out var el)) return 0m;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDecimal(out var dec)) return dec;
+        if (el.ValueKind == JsonValueKind.String && decimal.TryParse(el.GetString(), out var parsed)) return parsed;
+        return 0m;
+    }
+
+    private static int SelectPrimaryInsuIndex(IReadOnlyList<Yb1101InsuInfo> list)
+    {
+        if (list.Count == 0) return -1;
+
+        static bool IsPrimaryBasicPlan(string? code) => code is "310" or "390" or "EMPLOYEE" or "RESIDENT";
+        static bool IsActive(string? stas) => stas == "1";
+
+        for (var i = 0; i < list.Count; i++)
+            if (IsActive(list[i].PsnInsuStas) && IsPrimaryBasicPlan(list[i].Insutype))
+                return i;
+
+        for (var i = 0; i < list.Count; i++)
+            if (IsActive(list[i].PsnInsuStas))
+                return i;
+
+        for (var i = 0; i < list.Count; i++)
+            if (IsPrimaryBasicPlan(list[i].Insutype))
+                return i;
+
+        return 0;
+    }
+
+    private sealed record Yb1101BaseInfo(
+        string? PsnNo,
+        string? PsnCertType,
+        string? Certno,
+        string? PsnName,
+        string? Gend,
+        string? Naty,
+        string? Brdy,
+        string? Age,
+        string? ExpContent);
+
+    private sealed record Yb1101InsuInfo(
+        decimal Balc,
+        string? Insutype,
+        string? PsnType,
+        string? PsnInsuStas,
+        string? PsnInsuDate,
+        string? PausInsuDate,
+        string? CvlservFlag,
+        string? InsuplcAdmdvs,
+        string? EmpName,
+        string? PsnMgtcode,
+        string? ExpContent);
+
+    private sealed record Yb1101IdetInfo(
+        string? PsnIdetType,
+        string? PsnTypeLv,
+        string? Memo,
+        string? Begntime,
+        string? Endtime);
 
     private static (long StaffId, string OpterNo, string OpterName) GetActorInfo(ClaimsPrincipal p)
     {

@@ -23,6 +23,8 @@ backups/
 *.dump
 *.bak
 *.tsbuildinfo
+deploy/NewHis.HardwareAgent-win-x86/
+deploy/*.zip
 
 # Logs & OS
 *.log

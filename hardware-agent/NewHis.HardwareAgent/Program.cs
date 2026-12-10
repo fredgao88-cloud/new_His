@@ -2,13 +2,13 @@ using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Printing;
 using System.Net;
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using NewHis.HardwareAgent;
 
 /// <summary>
 /// 新 HIS 本地硬件代理（127.0.0.1:18180）
-/// - 支持医院窗口 32 位发布（dotnet publish -r win-x86）对接读卡 DLL；
+/// - 支持医院窗口 32 位发布（dotnet publish -r win-x86）对接内蒙古医保读卡组件 HeaSecReadInfo.dll（无 PSAM 在线加密机 HSM 两步认证）与身份证读卡（Termb.dll / RdCard.dll / HeaSecReadInfo.dll）；
 /// - 真实调用 Windows 原生 PrintDocument 静默直打（零浏览器弹窗，支持指定打印机、A4/A5/B5、横纵向、页边距与多份连打）；
 /// - 严格执行 Origin 白名单 + 本地会话 Token + jobId 打印幂等 + 单 STA 线程串行读卡。
 /// </summary>
@@ -20,16 +20,22 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 var allowedOrigins = builder.Configuration.GetSection("AllowedOrigins").Get<string[]>()
-    ?? ["http://localhost:5173", "http://127.0.0.1:5173"];
+    ?? ["http://localhost:5173", "http://127.0.0.1:5173", "*"];
 
 var pairingToken = Environment.GetEnvironmentVariable("NEWHIS_AGENT_TOKEN")
     ?? "newhis-local-agent-dev-token";
+
+var cardReaderOptions = builder.Configuration.GetSection("CardReader").Get<CardReaderOptions>()
+    ?? new CardReaderOptions();
+var cardReader = new CardReaderService(cardReaderOptions);
 
 var app = builder.Build();
 
 Console.WriteLine("============================================================");
 Console.WriteLine(" NewHis.HardwareAgent listening on http://127.0.0.1:18180");
+Console.WriteLine($" Process Arch: {(Environment.Is64BitProcess ? "x64 (请使用 win-x86 32位发布以对接读卡DLL)" : "x86")}");
 Console.WriteLine($" Default Windows Printer: {new PrinterSettings().PrinterName}");
+Console.WriteLine($" CardReader Mode: {cardReaderOptions.Mode} | HeaSec: {cardReaderOptions.HeaSec.Ip}:{cardReaderOptions.HeaSec.Port}");
 Console.WriteLine("============================================================");
 
 var staQueue = new StaCardReaderQueue();
@@ -41,7 +47,8 @@ app.Use(async (ctx, next) =>
     var origin = ctx.Request.Headers.Origin.FirstOrDefault();
     if (!string.IsNullOrWhiteSpace(origin))
     {
-        if (!allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase))
+        var allowAny = allowedOrigins.Contains("*", StringComparer.Ordinal);
+        if (!allowAny && !allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase))
         {
             ctx.Response.StatusCode = 403;
             await ctx.Response.WriteAsJsonAsync(new { code = "ORIGIN_FORBIDDEN", detail = $"Origin '{origin}' 不在白名单内。" });
@@ -79,6 +86,8 @@ app.MapGet("/status", () => Results.Ok(new
     loopbackOnly = true,
     port = 18180,
     ready = true,
+    allowedOrigins,
+    cardReader = cardReader.GetStatusSnapshot(),
     defaultPrinter = new PrinterSettings().PrinterName,
     timestamp = DateTimeOffset.Now
 }));
@@ -96,7 +105,7 @@ app.MapGet("/printers", () =>
 
 app.MapPost("/command", async (AgentCommandRequest req) =>
 {
-    var action = (req.Action ?? "").Trim().ToUpperInvariant();
+    var action = (req.Action ?? req.CommandType ?? "").Trim().ToUpperInvariant();
     return action switch
     {
         "READ_ID_CARD" or "READ_YB_CARD" => Results.Ok(await staQueue.ExecuteAsync(() =>
@@ -104,21 +113,14 @@ app.MapPost("/command", async (AgentCommandRequest req) =>
             using var mutex = new Mutex(false, @"Global\NewHis_CardReader_Lock");
             if (!mutex.WaitOne(TimeSpan.FromSeconds(10)))
             {
-                return (object)new { ok = false, code = "CARD_READER_BUSY", req.RequestId, req.PatientId };
+                return (object)new { ok = false, success = false, code = "CARD_READER_BUSY", detail = "读卡器正忙，请稍后重试。", action, requestId = req.RequestId, patientId = req.PatientId };
             }
             try
             {
-                return (object)new
-                {
-                    ok = true,
-                    action,
-                    requestId = req.RequestId,
-                    patientId = req.PatientId,
-                    mdtrtCertType = action == "READ_YB_CARD" ? "03" : "02",
-                    mdtrtCertNo = "15020319800101001X",
-                    cardSn = action == "READ_YB_CARD" ? "NMG0000001" : "",
-                    simulated = true
-                };
+                var result = action == "READ_YB_CARD"
+                    ? cardReader.ReadYbCard(req.RequestId, req.PatientId)
+                    : cardReader.ReadIdCard(req.RequestId, req.PatientId);
+                return result.ToResponsePayload();
             }
             finally
             {
@@ -127,7 +129,7 @@ app.MapPost("/command", async (AgentCommandRequest req) =>
         })),
         "PRINT_DIRECT" or "PRINT_RECEIPT" or "PRINT_INVOICE" or "PRINT_BARCODE" or "PRINT_WRISTBAND"
             => Results.Ok(HandleDirectWindowsPrint(req, completedPrintJobs)),
-        _ => Results.BadRequest(new { ok = false, code = "UNKNOWN_ACTION", detail = $"不支持的硬件指令：{action}" })
+        _ => Results.BadRequest(new { ok = false, success = false, code = "UNKNOWN_ACTION", detail = $"不支持的硬件指令：{action}" })
     };
 });
 
@@ -162,7 +164,7 @@ static object HandleDirectWindowsPrint(AgentCommandRequest req, ConcurrentDictio
 
     if (!pd.PrinterSettings.IsValid)
     {
-        return new { ok = false, code = "PRINTER_NOT_FOUND", detail = $"未找到 Windows 打印机：{targetPrinter}" };
+        return new { ok = false, success = false, code = "PRINTER_NOT_FOUND", detail = $"未找到 Windows 打印机：{targetPrinter}" };
     }
 
     // 匹配纸张大小（A4 / A5 / B5）
@@ -224,7 +226,8 @@ static object HandleDirectWindowsPrint(AgentCommandRequest req, ConcurrentDictio
     var res = new
     {
         ok = true,
-        action = req.Action,
+        success = true,
+        action = req.Action ?? req.CommandType,
         jobId,
         printer = targetPrinter,
         paperSize = paperSizeName,
@@ -236,7 +239,8 @@ static object HandleDirectWindowsPrint(AgentCommandRequest req, ConcurrentDictio
     cache.TryAdd(jobId, new
     {
         ok = true,
-        action = req.Action,
+        success = true,
+        action = req.Action ?? req.CommandType,
         jobId,
         printer = targetPrinter,
         paperSize = paperSizeName,
@@ -263,6 +267,7 @@ static List<string> ExtractLinesFromHtml(string html)
 
 sealed record AgentCommandRequest(
     string? Action,
+    string? CommandType,
     string? RequestId,
     long? PatientId,
     string? JobId,

@@ -22,6 +22,12 @@ public sealed record CreatePatientRequest(
     string? DefaultFeeType,
     string? Mrn);
 
+public sealed record UpdatePatientRequest(
+    string? Phone,
+    string? Address,
+    DateTime? BirthDate,
+    string? DefaultFeeType);
+
 public static class PatientsModule
 {
     public static IServiceCollection AddPatientsModule(this IServiceCollection services) => services;
@@ -39,7 +45,8 @@ public static class PatientsModule
                 SELECT id, mrn, name, pinyin_code AS "pinyinCode", gender,
                        birth_date AS "birthDate", id_card_no AS "idCardNo",
                        phone, address, default_fee_type AS "defaultFeeType",
-                       yb_psn_no AS "ybPsnNo", created_at AS "createdAt"
+                       yb_psn_no AS "ybPsnNo", yb_insutype AS "ybInsutype",
+                       yb_insuplc_admdvs AS "ybInsuplcAdmdvs", created_at AS "createdAt"
                 FROM pat_patient
                 WHERE merged_to_patient_id IS NULL
                   AND (@Keyword IS NULL
@@ -131,6 +138,42 @@ public static class PatientsModule
                 }
                 throw;
             }
+        });
+
+        group.MapPut("/{id:long}", async (
+            long id,
+            UpdatePatientRequest req,
+            IDbConnectionFactory dbFactory,
+            CancellationToken ct) =>
+        {
+            await using var conn = await dbFactory.OpenConnectionAsync(ct);
+            var updated = await conn.QuerySingleOrDefaultAsync(new CommandDefinition("""
+                UPDATE pat_patient
+                SET phone = COALESCE(@Phone, phone),
+                    address = COALESCE(@Address, address),
+                    birth_date = COALESCE(@BirthDate, birth_date),
+                    default_fee_type = COALESCE(@FeeType, default_fee_type),
+                    updated_at = NOW()
+                WHERE id = @Id
+                RETURNING id, mrn, name, pinyin_code AS "pinyinCode", gender,
+                          birth_date AS "birthDate", id_card_no AS "idCardNo",
+                          phone, address, default_fee_type AS "defaultFeeType",
+                          yb_psn_no AS "ybPsnNo", yb_insutype AS "ybInsutype",
+                          yb_insuplc_admdvs AS "ybInsuplcAdmdvs";
+                """, new
+            {
+                Id = id,
+                Phone = req.Phone is null ? null : req.Phone.Trim(),
+                Address = req.Address is null ? null : req.Address.Trim(),
+                req.BirthDate,
+                FeeType = string.IsNullOrWhiteSpace(req.DefaultFeeType) ? null : req.DefaultFeeType.Trim().ToUpperInvariant()
+            }, cancellationToken: ct));
+
+            if (updated is null)
+            {
+                throw new BusinessException(ErrorCodes.NotFound, "患者不存在", $"未找到患者 ID={id}。", 404);
+            }
+            return Results.Ok(updated);
         });
 
         return api;

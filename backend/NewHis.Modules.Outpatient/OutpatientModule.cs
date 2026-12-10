@@ -22,9 +22,13 @@ public sealed record CreateRegistrationRequest(
     string? YbMedType = null,
     string? YbInsutype = null,
     string? YbInsuplcAdmdvs = null,
-    string? YbMdtrtId = null);
+    string? YbMdtrtId = null,
+    string? YbCertType = null,
+    string? YbCertNo = null,
+    string? YbCardSn = null);
 
 public sealed record CancelRegistrationRequest(string? Reason, int RowVersion);
+public sealed record ReassignRegistrationRequest(long DeptId, long? DoctorStaffId, string? Reason, int RowVersion);
 public sealed record RowVersionRequest(int RowVersion);
 
 public sealed record UpdateEncounterRequest(
@@ -124,6 +128,16 @@ public static class OutpatientModule
                     var deptInfo = await preConn.QueryFirstOrDefaultAsync<(string code, string name)>(new CommandDefinition(
                         "SELECT code, name FROM sys_dept WHERE id = @Id;",
                         new { Id = req.DeptId }, cancellationToken: ct));
+                    string? doctorNo = null;
+                    string? doctorName = null;
+                    if (req.DoctorStaffId.HasValue)
+                    {
+                        var docInfo = await preConn.QueryFirstOrDefaultAsync<(string? practitionerCode, string? staffNo, string? name)>(new CommandDefinition(
+                            "SELECT yb_practitioner_code, staff_no, name FROM sys_staff WHERE id = @Id;",
+                            new { Id = req.DoctorStaffId.Value }, cancellationToken: ct));
+                        doctorNo = !string.IsNullOrWhiteSpace(docInfo.practitionerCode) ? docInfo.practitionerCode.Trim() : docInfo.staffNo;
+                        doctorName = docInfo.name;
+                    }
 
                     ybMedType ??= "11";
                     ybInsutype ??= patYb.insutype ?? "EMPLOYEE";
@@ -132,6 +146,8 @@ public static class OutpatientModule
                     if (string.IsNullOrWhiteSpace(ybMdtrtId))
                     {
                         var insutypeCode = ybInsutype == "EMPLOYEE" ? "310" : ybInsutype == "RESIDENT" ? "390" : ybInsutype;
+                        var certType2201 = string.IsNullOrWhiteSpace(req.YbCertType) ? "02" : req.YbCertType.Trim();
+                        var certNo2201 = !string.IsNullOrWhiteSpace(req.YbCertNo) ? req.YbCertNo.Trim() : (patYb.idCardNo ?? "");
                         var input2201 = new
                         {
                             data = new
@@ -139,11 +155,12 @@ public static class OutpatientModule
                                 psn_no = patYb.psnNo ?? patYb.idCardNo ?? req.PatientId.ToString(),
                                 insutype = insutypeCode,
                                 begntime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                                mdtrt_cert_type = "02",
-                                mdtrt_cert_no = patYb.idCardNo ?? "",
+                                mdtrt_cert_type = certType2201,
+                                mdtrt_cert_no = certNo2201,
+                                card_sn = req.YbCardSn?.Trim() ?? "",
                                 ipt_otp_no = regNo,
-                                atddr_no = req.DoctorStaffId?.ToString() ?? staffId.ToString(),
-                                dr_name = opterName,
+                                atddr_no = !string.IsNullOrWhiteSpace(doctorNo) ? doctorNo : (req.DoctorStaffId?.ToString() ?? opterNo),
+                                dr_name = !string.IsNullOrWhiteSpace(doctorName) ? doctorName : opterName,
                                 dept_code = deptInfo.code ?? req.DeptId.ToString(),
                                 dept_name = deptInfo.name ?? "门诊",
                                 caty = deptInfo.code ?? "01",
@@ -344,6 +361,270 @@ public static class OutpatientModule
             return Results.Ok(result);
         });
 
+        // 2.1 门诊改挂/换医生（方案A：未接诊且未收费时，医保号自动执行 2202 撤销原号 + 2201 按新医生重挂，自费号本地直接更新）
+        group.MapPost("/registrations/{id:long}/reassign", async (
+            long id,
+            ReassignRegistrationRequest req,
+            ClaimsPrincipal principal,
+            IDbConnectionFactory dbFactory,
+            IYbGatewayClient ybGateway,
+            CancellationToken ct) =>
+        {
+            var staffId = GetStaffId(principal);
+            var opterNo = principal.FindFirstValue("staff_no") ?? staffId.ToString();
+            var opterName = principal.FindFirstValue(ClaimTypes.Name) ?? "操作员";
+            var reasonText = string.IsNullOrWhiteSpace(req.Reason) ? "挂号窗口改挂换医生" : req.Reason.Trim();
+
+            // 预查目标科室与目标医生信息
+            string targetDeptCode, targetDeptName;
+            string? targetDoctorCode = null, targetDoctorName = null;
+            await using (var metaConn = await dbFactory.OpenConnectionAsync(ct))
+            {
+                var deptRow = await metaConn.QuerySingleOrDefaultAsync<(string Code, string Name)>(new CommandDefinition(
+                    "SELECT code, name FROM sys_dept WHERE id = @Id;",
+                    new { Id = req.DeptId }, cancellationToken: ct));
+                if (string.IsNullOrWhiteSpace(deptRow.Name))
+                {
+                    throw new BusinessException(ErrorCodes.ValidationFailed, "目标科室无效", $"未找到科室 ID={req.DeptId}。", 400);
+                }
+                targetDeptCode = deptRow.Code;
+                targetDeptName = deptRow.Name;
+
+                if (req.DoctorStaffId.HasValue)
+                {
+                    var docRow = await metaConn.QuerySingleOrDefaultAsync<(string? PractitionerCode, string? StaffNo, string? Name)>(new CommandDefinition(
+                        "SELECT yb_practitioner_code, staff_no, name FROM sys_staff WHERE id = @Id;",
+                        new { Id = req.DoctorStaffId.Value }, cancellationToken: ct));
+                    if (string.IsNullOrWhiteSpace(docRow.Name))
+                    {
+                        throw new BusinessException(ErrorCodes.ValidationFailed, "目标医生无效", $"未找到医生 ID={req.DoctorStaffId.Value}。", 400);
+                    }
+                    targetDoctorCode = !string.IsNullOrWhiteSpace(docRow.PractitionerCode) ? docRow.PractitionerCode.Trim() : docRow.StaffNo;
+                    targetDoctorName = docRow.Name;
+                }
+            }
+
+            // 第一步：原子校验并锁定原挂号记录；自费号直接就地更新，医保号执行 2202 撤销并先落库 CANCELLED 防幽灵单
+            ReassignOldRegRow? oldYbReg = null;
+            string? ybCancelMsgId = null;
+            object? localUpdateResult = null;
+
+            await HisTransactionRunner.ExecuteAsync(dbFactory, async (conn, tx) =>
+            {
+                await HisTransactionRunner.LockOutpatientRegistrationAsync(conn, tx, id, ct);
+
+                var reg = await conn.QuerySingleOrDefaultAsync<ReassignOldRegRow>(new CommandDefinition("""
+                    SELECT id AS Id, reg_no AS RegNo, patient_id AS PatientId,
+                           dept_id AS DeptId, doctor_staff_id AS DoctorStaffId,
+                           visit_type AS VisitType, fee_type AS FeeType,
+                           yb_mdtrt_id AS YbMdtrtId, yb_med_type AS YbMedType,
+                           yb_insutype AS YbInsutype, yb_insuplc_admdvs AS YbInsuplcAdmdvs,
+                           reg_fee AS RegFee, reg_date AS RegDate,
+                           reg_status AS RegStatus, consult_status AS ConsultStatus,
+                           row_version AS RowVersion
+                    FROM op_registration WHERE id = @Id;
+                    """, new { Id = id }, tx, cancellationToken: ct))
+                    ?? throw new BusinessException(ErrorCodes.NotFound, "挂号记录不存在", $"未找到 ID={id} 的挂号记录。", 404);
+
+                if (reg.RowVersion != req.RowVersion)
+                {
+                    throw new BusinessException(ErrorCodes.ConcurrencyConflict, "并发版本冲突", "挂号记录已被修改，请刷新后重试。", 409);
+                }
+                if (reg.RegStatus != "REGISTERED")
+                {
+                    throw new BusinessException(ErrorCodes.OrderInvalidTransition, "不可改挂", "已退号作废的挂号单不可修改医生或科室。", 422);
+                }
+                if (reg.ConsultStatus != "WAITING")
+                {
+                    throw new BusinessException(ErrorCodes.RegCannotCancelAfterConsult, "已接诊不可直接改挂", $"患者当前接诊状态为 {reg.ConsultStatus}，请先取消接诊后再改挂。", 422);
+                }
+                if (reg.DeptId == req.DeptId && reg.DoctorStaffId == req.DoctorStaffId)
+                {
+                    throw new BusinessException(ErrorCodes.ValidationFailed, "未发生变化", "新选择的科室和接诊医生与原挂号一致。", 400);
+                }
+
+                var hasCharges = await conn.ExecuteScalarAsync<bool>(new CommandDefinition(
+                    "SELECT EXISTS(SELECT 1 FROM fin_charge_item WHERE registration_id = @Id AND quantity > 0 AND refunded_qty < quantity);",
+                    new { Id = id }, tx, cancellationToken: ct));
+                if (hasCharges)
+                {
+                    throw new BusinessException(ErrorCodes.RegCannotCancelAfterConsult, "存在未退费用", "该挂号单下已有有效费用明细，请先退费后再改挂。", 422);
+                }
+
+                var isYb = reg.FeeType.StartsWith("YB_", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(reg.YbMdtrtId);
+                if (!isYb)
+                {
+                    var nextVer = reg.RowVersion + 1;
+                    await conn.ExecuteAsync(new CommandDefinition("""
+                        UPDATE op_registration
+                        SET dept_id = @DeptId,
+                            doctor_staff_id = @DoctorStaffId,
+                            row_version = @NextVer
+                        WHERE id = @Id;
+                        """, new { Id = id, req.DeptId, req.DoctorStaffId, NextVer = nextVer }, tx, cancellationToken: ct));
+
+                    localUpdateResult = new
+                    {
+                        id,
+                        regNo = reg.RegNo,
+                        deptId = req.DeptId,
+                        deptName = targetDeptName,
+                        doctorStaffId = req.DoctorStaffId,
+                        doctorName = targetDoctorName,
+                        reassignedMode = "LOCAL_UPDATE",
+                        rowVersion = nextVer
+                    };
+                    return true;
+                }
+
+                // 医保号：先调 2202 撤销原医保挂号
+                var psnNo = await conn.ExecuteScalarAsync<string?>(new CommandDefinition(
+                    "SELECT yb_psn_no FROM pat_patient WHERE id = @Id;",
+                    new { Id = reg.PatientId }, tx, cancellationToken: ct));
+
+                var input2202 = new
+                {
+                    data = new
+                    {
+                        mdtrt_id = reg.YbMdtrtId,
+                        psn_no = psnNo ?? reg.PatientId.ToString(),
+                        ipt_otp_no = reg.RegNo
+                    }
+                };
+                var ybCancelRes = await ybGateway.CallTransactionAsync(
+                    "2202", staffId, opterNo, opterName, input2202, reg.PatientId, null, reg.YbInsuplcAdmdvs, ct);
+                if (!ybCancelRes.Success)
+                {
+                    throw new BusinessException(
+                        ErrorCodes.YbGatewayError,
+                        "改挂失败：原医保挂号撤销(2202)失败",
+                        ybCancelRes.ErrMsg ?? "医保网关拒绝撤销原挂号，原挂号记录保持不变。",
+                        502);
+                }
+
+                ybCancelMsgId = ybCancelRes.MsgId;
+                await conn.ExecuteAsync(new CommandDefinition("""
+                    UPDATE op_registration
+                    SET reg_status = 'CANCELLED',
+                        cancel_reason = @Reason,
+                        cancelled_by = @CancelledBy,
+                        cancelled_at = NOW(),
+                        row_version = row_version + 1
+                    WHERE id = @Id;
+                    """, new { Id = id, Reason = $"{reasonText}（改挂自动2202撤销）", CancelledBy = staffId }, tx, cancellationToken: ct));
+
+                oldYbReg = reg;
+                return true;
+            }, ct);
+
+            if (localUpdateResult is not null)
+            {
+                return Results.Ok(localUpdateResult);
+            }
+
+            // 第二步（医保号）：按新科室/新医生生成新门诊流水号并调用 2201 重新登记
+            var src = oldYbReg!;
+            var newRegNo = $"MZ{DateTime.Now:yyyyMMddHHmmss}{Random.Shared.Next(10, 99)}";
+            string? newYbMdtrtId = null;
+            string? ybRegMsgId = null;
+
+            await using (var patConn = await dbFactory.OpenConnectionAsync(ct))
+            {
+                var patYb = await patConn.QueryFirstOrDefaultAsync<(string? psnNo, string? idCardNo)>(new CommandDefinition(
+                    "SELECT yb_psn_no, id_card_no FROM pat_patient WHERE id = @Id;",
+                    new { Id = src.PatientId }, cancellationToken: ct));
+
+                var insutypeCode = src.YbInsutype == "EMPLOYEE" ? "310" : src.YbInsutype == "RESIDENT" ? "390" : (src.YbInsutype ?? "310");
+                var input2201 = new
+                {
+                    data = new
+                    {
+                        psn_no = patYb.psnNo ?? patYb.idCardNo ?? src.PatientId.ToString(),
+                        insutype = insutypeCode,
+                        begntime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        mdtrt_cert_type = "02",
+                        mdtrt_cert_no = patYb.idCardNo ?? "",
+                        card_sn = "",
+                        ipt_otp_no = newRegNo,
+                        atddr_no = !string.IsNullOrWhiteSpace(targetDoctorCode) ? targetDoctorCode : (req.DoctorStaffId?.ToString() ?? opterNo),
+                        dr_name = !string.IsNullOrWhiteSpace(targetDoctorName) ? targetDoctorName : opterName,
+                        dept_code = targetDeptCode,
+                        dept_name = targetDeptName,
+                        caty = targetDeptCode,
+                        med_type = src.YbMedType ?? "11"
+                    }
+                };
+
+                var ybRegRes = await ybGateway.CallTransactionAsync(
+                    "2201", staffId, opterNo, opterName, input2201, src.PatientId, null, src.YbInsuplcAdmdvs, ct);
+                if (!ybRegRes.Success)
+                {
+                    throw new BusinessException(
+                        ErrorCodes.YbGatewayError,
+                        "原医保号已2202撤销，但新挂号(2201)失败",
+                        $"原挂号 {src.RegNo} 已成功从医保撤销（2202），重新登记新号失败：{ybRegRes.ErrMsg ?? "网关异常"}，请重新办理挂号。",
+                        502);
+                }
+
+                ybRegMsgId = ybRegRes.MsgId;
+                if (ybRegRes.Output.HasValue
+                    && ybRegRes.Output.Value.TryGetProperty("data", out var dataEl)
+                    && dataEl.TryGetProperty("mdtrt_id", out var midEl))
+                {
+                    newYbMdtrtId = midEl.GetString();
+                }
+                newYbMdtrtId ??= $"MDTRT2201{DateTime.Now:yyyyMMddHHmmss}";
+            }
+
+            // 第三步：落库新挂号记录
+            var newId = await HisTransactionRunner.ExecuteAsync(dbFactory, async (conn, tx) =>
+            {
+                return await conn.ExecuteScalarAsync<long>(new CommandDefinition("""
+                    INSERT INTO op_registration
+                        (reg_no, patient_id, dept_id, doctor_staff_id, visit_type, fee_type,
+                         yb_mdtrt_id, yb_med_type, yb_insutype, yb_insuplc_admdvs,
+                         reg_fee, reg_date, reg_status, consult_status, created_by)
+                    VALUES
+                        (@RegNo, @PatientId, @DeptId, @DoctorStaffId, @VisitType, @FeeType,
+                         @YbMdtrtId, @YbMedType, @YbInsutype, @YbAdmdvs,
+                         @RegFee, @RegDate, 'REGISTERED', 'WAITING', @CreatedBy)
+                    RETURNING id;
+                    """, new
+                {
+                    RegNo = newRegNo,
+                    src.PatientId,
+                    req.DeptId,
+                    req.DoctorStaffId,
+                    src.VisitType,
+                    src.FeeType,
+                    YbMdtrtId = newYbMdtrtId,
+                    src.YbMedType,
+                    src.YbInsutype,
+                    YbAdmdvs = src.YbInsuplcAdmdvs,
+                    src.RegFee,
+                    src.RegDate,
+                    CreatedBy = staffId
+                }, tx, cancellationToken: ct));
+            }, ct);
+
+            return Results.Ok(new
+            {
+                id = newId,
+                regNo = newRegNo,
+                cancelledOldId = src.Id,
+                cancelledOldRegNo = src.RegNo,
+                deptId = req.DeptId,
+                deptName = targetDeptName,
+                doctorStaffId = req.DoctorStaffId,
+                doctorName = targetDoctorName,
+                ybMdtrtId = newYbMdtrtId,
+                ybCancelMsgId,
+                ybRegMsgId,
+                reassignedMode = "YB_CANCEL_AND_REREGISTER",
+                rowVersion = 1
+            });
+        });
+
         // 3. 门诊待诊/就诊中/已诊列表（受 OP_WAITLIST_SCOPE 控制，携带状态透明化字段）
         group.MapGet("/waitlist", async (
             long? deptId,
@@ -382,10 +663,13 @@ public static class OutpatientModule
             var rows = await conn.QueryAsync<WaitlistRow>(new CommandDefinition("""
                 SELECT r.id AS Id, r.reg_no AS RegNo, r.patient_id AS PatientId,
                        p.mrn AS Mrn, p.name AS PatientName, p.gender AS Gender, p.birth_date AS BirthDate,
-                       p.phone AS Phone, r.dept_id AS DeptId, d.name AS DeptName,
+                       p.id_card_no AS IdCardNo, p.phone AS Phone, p.address AS Address,
+                       p.yb_psn_no AS YbPsnNo,
+                       r.dept_id AS DeptId, d.name AS DeptName,
                        r.doctor_staff_id AS DoctorStaffId, s.name AS DoctorName,
                        r.visit_type AS VisitType, r.fee_type AS FeeType, r.reg_fee AS RegFee,
                        r.yb_mdtrt_id AS YbMdtrtId, r.yb_med_type AS YbMedType,
+                       r.yb_insutype AS YbInsutype, r.yb_insuplc_admdvs AS YbInsuplcAdmdvs,
                        r.reg_date AS RegDate, r.reg_status AS RegStatus, r.consult_status AS ConsultStatus,
                        r.created_at AS CreatedAt, r.row_version AS RowVersion,
                        e.id AS EncounterId, e.primary_diag_name AS PrimaryDiagName
@@ -412,9 +696,10 @@ public static class OutpatientModule
                 var (allowed, disabled) = ComputeRegActions(r.RegStatus, r.ConsultStatus);
                 return new
                 {
-                    r.Id, r.RegNo, r.PatientId, r.Mrn, r.PatientName, r.Gender, r.BirthDate, r.Phone,
+                    r.Id, r.RegNo, r.PatientId, r.Mrn, r.PatientName, r.Gender, r.BirthDate,
+                    r.IdCardNo, r.Phone, r.Address, r.YbPsnNo,
                     r.DeptId, r.DeptName, r.DoctorStaffId, r.DoctorName, r.VisitType, r.FeeType,
-                    r.YbMdtrtId, r.YbMedType,
+                    r.YbMdtrtId, r.YbMedType, r.YbInsutype, r.YbInsuplcAdmdvs,
                     r.RegFee, r.RegDate, r.RegStatus, r.ConsultStatus, r.CreatedAt, r.RowVersion,
                     r.EncounterId, r.PrimaryDiagName,
                     allowedActions = allowed,
@@ -944,7 +1229,10 @@ public static class OutpatientModule
         public string PatientName { get; init; } = "";
         public string Gender { get; init; } = "";
         public DateTime? BirthDate { get; init; }
+        public string? IdCardNo { get; init; }
         public string? Phone { get; init; }
+        public string? Address { get; init; }
+        public string? YbPsnNo { get; init; }
         public long DeptId { get; init; }
         public string DeptName { get; init; } = "";
         public long? DoctorStaffId { get; init; }
@@ -953,6 +1241,8 @@ public static class OutpatientModule
         public string FeeType { get; init; } = "";
         public string? YbMdtrtId { get; init; }
         public string? YbMedType { get; init; }
+        public string? YbInsutype { get; init; }
+        public string? YbInsuplcAdmdvs { get; init; }
         public decimal RegFee { get; init; }
         public DateTime RegDate { get; init; }
         public string RegStatus { get; init; } = "";
@@ -961,6 +1251,26 @@ public static class OutpatientModule
         public int RowVersion { get; init; }
         public long? EncounterId { get; init; }
         public string? PrimaryDiagName { get; init; }
+    }
+
+    private sealed class ReassignOldRegRow
+    {
+        public long Id { get; init; }
+        public string RegNo { get; init; } = "";
+        public long PatientId { get; init; }
+        public long DeptId { get; init; }
+        public long? DoctorStaffId { get; init; }
+        public string VisitType { get; init; } = "NORMAL";
+        public string FeeType { get; init; } = "SELF_PAY";
+        public string? YbMdtrtId { get; init; }
+        public string? YbMedType { get; init; }
+        public string? YbInsutype { get; init; }
+        public string? YbInsuplcAdmdvs { get; init; }
+        public decimal RegFee { get; init; }
+        public DateTime RegDate { get; init; }
+        public string RegStatus { get; init; } = "";
+        public string ConsultStatus { get; init; } = "";
+        public int RowVersion { get; init; }
     }
 
     private sealed class EncounterMetaRow

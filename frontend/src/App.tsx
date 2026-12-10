@@ -23,6 +23,7 @@ import {
   ApiOutlined,
   CheckCircleFilled,
   CompressOutlined,
+  ContactsOutlined,
   DashboardOutlined,
   DatabaseOutlined,
   ExpandOutlined,
@@ -48,6 +49,7 @@ import {
   WardItem,
 } from './api/client';
 import DashboardView from './views/DashboardView';
+import PatientArchiveView, { ArchivePatientItem } from './views/PatientArchiveView';
 import MasterDataView from './views/MasterDataView';
 import OutpatientRegView from './views/OutpatientRegView';
 import OutpatientWorkbenchView from './views/OutpatientWorkbenchView';
@@ -70,6 +72,7 @@ interface NavMeta {
 
 const ALL_PAGES: Record<string, NavMeta> = {
   dashboard: { key: 'dashboard', label: '临床总览', icon: <DashboardOutlined /> },
+  patients: { key: 'patients', label: '患者检索与建档', icon: <ContactsOutlined />, requiredPerms: ['op:register', 'op:consult', 'ip:admit'] },
   'op-reg': { key: 'op-reg', label: '门诊挂号', icon: <UserAddOutlined />, requiredPerms: ['op:register'] },
   'op-doc': { key: 'op-doc', label: '门诊医生工作站', icon: <MedicineBoxOutlined />, requiredPerms: ['op:consult', 'op:rx'] },
   billing: { key: 'billing', label: '收费与药房发退药', icon: <AccountBookOutlined />, requiredPerms: ['op:settle', 'op:refund', 'pharmacy:dispense', 'pharmacy:return'] },
@@ -102,6 +105,7 @@ export default function App() {
   const [fontSizeLevel, setFontSizeLevel] = useState<'normal' | 'large'>('normal');
   const [openTabs, setOpenTabs] = useState<string[]>(['dashboard']);
   const [activeKey, setActiveKey] = useState<string>('dashboard');
+  const [pendingRegPatient, setPendingRegPatient] = useState<ArchivePatientItem | null>(null);
   const [loginForm] = Form.useForm();
 
   const loadHealth = async () => {
@@ -184,8 +188,23 @@ export default function App() {
     switch (key) {
       case 'dashboard':
         return <DashboardView user={user} departments={departments} wards={wards} onNavigate={navigateTo} />;
+      case 'patients':
+        return (
+          <PatientArchiveView
+            onGoRegister={(pat) => {
+              setPendingRegPatient(pat);
+              navigateTo('op-reg');
+            }}
+          />
+        );
       case 'op-reg':
-        return <OutpatientRegView departments={departments} />;
+        return (
+          <OutpatientRegView
+            departments={departments}
+            initialPatient={pendingRegPatient}
+            onInitialPatientConsumed={() => setPendingRegPatient(null)}
+          />
+        );
       case 'op-doc':
         return <OutpatientWorkbenchView departments={departments} wards={wards} />;
       case 'billing':
@@ -361,6 +380,9 @@ export default function App() {
           path: '/',
           routes: [
             { path: '/dashboard', name: '临床总览', icon: <DashboardOutlined /> },
+            hasAnyPermission(user, ALL_PAGES.patients.requiredPerms)
+              ? { path: '/patients', name: '患者检索与建档', icon: <ContactsOutlined /> }
+              : null,
             {
               path: '/op',
               name: '门诊业务',
@@ -391,7 +413,7 @@ export default function App() {
                 hasAnyPermission(user, ALL_PAGES.rbac.requiredPerms) ? { path: '/rbac', name: '权限与审计管理', icon: <SafetyCertificateOutlined /> } : null,
               ].filter(Boolean),
             },
-          ].filter((g) => !g.routes || g.routes.length > 0),
+          ].filter((g): g is NonNullable<typeof g> => g !== null && (!('routes' in g) || !g.routes || g.routes.length > 0)),
         }}
         menu={{ defaultOpenAll: true }}
         menuItemRender={(item, dom) => (
